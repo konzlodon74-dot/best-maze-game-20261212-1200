@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lantern Labyrinth</title>
+<style>
+html,body{margin:0;height:100%;background:#050914;overflow:hidden;font-family:Georgia,'Times New Roman',serif}
+#wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(1000px 650px at 50% 38%,#13233f 0%,#070d1d 55%,#03060f 100%)}
+canvas{display:block;box-shadow:0 24px 90px rgba(0,0,0,.75),0 0 0 1px rgba(120,200,210,.25);border-radius:10px;cursor:pointer}
+</style></head><body>
+<div id="wrap"><canvas id="c" width="1280" height="800"></canvas></div>
+<script>
+'use strict';
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+const W=1280,H=800,TILE=46;
+const params=new URLSearchParams(location.search);
+const shot=params.get('shot')||'';
+function fit(){const s=Math.min(innerWidth/W,innerHeight/H);cv.style.width=(W*s)+'px';cv.style.height=(H*s)+'px';}
+addEventListener('resize',fit);fit();
+// seeded rng
+function rng(seed){let a=seed>>>0;return()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+const hash=(x,y)=>{let h=Math.sin(x*127.1+y*311.7)*43758.5453;return h-Math.floor(h);};
+const LEVELS=[{w:23,h:17,name:'The Sunken Gate',seed:1207,gems:8,wraiths:2},
+{w:29,h:21,name:'Hall of Cold Bells',seed:8841,gems:12,wraiths:3},
+{w:35,h:25,name:'The Drowned Crown',seed:4409,gems:16,wraiths:4}];
+let state='title',level=0,grid=[],GW=0,GH=0,explored=new Set(),gems=[],wraiths=[],particles=[];
+let player={x:1.5,y:1.5,vx:0,vy:0,face:1,walk:0},exit={x:1,y:1},door={x:1,y:1},keyItem=null,hasKey=false,doorOpen=false;
+let timer=0,steps=0,gemCount=0,hearts=3,score=0,lastCell='',path=[],keys={},paused=false,msg='',msgT=0,shake=0,totalTime=0,totalSteps=0;
+let audio=null;
+function beep(f,d=.12,type='sine',g=.06){if(!audio)return;const o=audio.createOscillator(),gn=audio.createGain();o.type=type;o.frequency.value=f;gn.gain.setValueAtTime(g,audio.currentTime);gn.gain.exponentialRampToValueAtTime(.0001,audio.currentTime+d);o.connect(gn).connect(audio.destination);o.start();o.stop(audio.currentTime+d);}
+function chord(fs){fs.forEach((f,i)=>setTimeout(()=>beep(f,.35,'triangle',.05),i*90));}
+function initAudio(){if(!audio){try{audio=new(window.AudioContext||window.webkitAudioContext)();}catch(e){}}if(audio&&audio.state==='suspended')audio.resume();}
+const keyOf=(x,y)=>x+','+y;
+const isWall=(x,y)=>x<0||y<0||x>=GW||y>=GH||grid[y][x]===1||(!doorOpen&&x===door.x&&y===door.y);
+function genMaze(lv){
+ const L=LEVELS[lv];GW=L.w;GH=L.h;const R=rng(L.seed+lv*97);
+ grid=Array.from({length:GH},()=>Array(GW).fill(1));
+ const stack=[[1,1]];grid[1][1]=0;
+ while(stack.length){const[cx,cy]=stack[stack.length-1];const dirs=[[2,0],[-2,0],[0,2],[0,-2]].filter(([dx,dy])=>{const nx=cx+dx,ny=cy+dy;return nx>0&&ny>0&&nx<GW-1&&ny<GH-1&&grid[ny][nx]===1;});
+  if(!dirs.length){stack.pop();continue;}const[dx,dy]=dirs[(R()*dirs.length)|0];grid[cy+dy/2][cx+dx/2]=0;grid[cy+dy][cx+dx]=0;stack.push([cx+dx,cy+dy]);}
+ // knock a few loops so routes can be clever, not only correct
+ for(let i=0;i<GW*GH/55;i++){const x=1+((R()*(GW-2))|0),y=1+((R()*(GH-2))|0);if(grid[y][x]===1&&((grid[y][x-1]===0&&grid[y][x+1]===0)||(grid[y-1]&&grid[y+1]&&grid[y-1][x]===0&&grid[y+1][x]===0)))grid[y][x]=0;}
+ exit={x:GW-2,y:GH-2};grid[exit.y][exit.x]=0;
+ // door guards the exit approach: pick a floor neighbour of exit
+ const nb=[[1,0],[-1,0],[0,1],[0,-1]].map(([dx,dy])=>({x:exit.x+dx,y:exit.y+dy})).filter(p=>grid[p.y]&&grid[p.y][p.x]===0);
+ door=nb[0]||{x:exit.x-1,y:exit.y};
+ const floors=[];for(let y=1;y<GH-1;y++)for(let x=1;x<GW-1;x++)if(grid[y][x]===0&&!(x===1&&y===1)&&!(x===exit.x&&y===exit.y)&&!(x===door.x&&y===door.y))floors.push({x,y,d:Math.abs(x-1)+Math.abs(y-1)});
+ const far=floors.filter(p=>p.d>GW*.55);keyItem=far[(R()*far.length)|0]||floors[floors.length-1];
+ gems=[];const shuffled=floors.slice().sort(()=>R()-.5);
+ for(const p of shuffled){if(gems.length>=L.gems)break;if(p===keyItem)continue;if(gems.some(g=>Math.abs(g.x-p.x)+Math.abs(g.y-p.y)<4))continue;gems.push({x:p.x,y:p.y,taken:false,hue:R()});}
+ wraiths=[];for(let i=0;i<L.wraiths;i++){const p=far[(R()*far.length)|0]||{x:GW-4,y:3};wraiths.push({x:p.x+.5,y:p.y+.5,tx:p.x,ty:p.y,t:R()*6,sp:.9+R()*.5});}
+ explored=new Set();player={x:1.5,y:1.5,vx:0,vy:0,face:1,walk:0};hasKey=false;doorOpen=false;path=[];lastCell='1,1';
+ markExplored();
+}
+function markExplored(){const px=Math.floor(player.x),py=Math.floor(player.y);for(let y=py-4;y<=py+4;y++)for(let x=px-4;x<=px+4;x++){if(x<0||y<0||x>=GW||y>=GH)continue;if((x-px)**2+(y-py)**2<=17)explored.add(keyOf(x,y));}}
+function startRun(){level=0;timer=0;steps=0;gemCount=0;hearts=3;score=0;totalTime=0;totalSteps=0;paused=false;genMaze(0);state='play';msg='Find the brass key, then the golden door';msgT=4;}
+function bfs(sx,sy,tx,ty){const q=[[sx,sy]],prev=new Map([[keyOf(sx,sy),null]]);
+ while(q.length){const[x,y]=q.shift();if(x===tx&&y===ty){const p=[];let k=keyOf(x,y);while(k){const[a,b]=k.split(',').map(Number);p.unshift({x:a,y:b});k=prev.get(k);}return p;}
+  for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){const nx=x+dx,ny=y+dy,k=keyOf(nx,ny);if(!prev.has(k)&&!isWall(nx,ny)){prev.set(k,keyOf(x,y));q.push([nx,ny]);}}}
+ return[];}
+function fmt(t){const m=Math.floor(t/60),s=Math.floor(t%60);return String(m).padStart(2,'0')+':'+String(s).padStart(2,'0');}
+function burst(x,y,col,n=18){for(let i=0;i<n;i++){const a=Math.random()*6.28,v=.5+Math.random()*2.2;particles.push({x,y,vx:Math.cos(a)*v,vy:Math.sin(a)*v-1,life:1,col,r:2+Math.random()*3});}}
+function collide(nx,ny){const r=.30;for(const[cx,cy]of[[nx-r,ny-r],[nx+r,ny-r],[nx-r,ny+r],[nx+r,ny+r]])if(isWall(Math.floor(cx),Math.floor(cy)))return true;return false;}
+let last=performance.now(),clock=0;
+function update(dt){
+ clock+=dt;particles=particles.filter(p=>{p.x+=p.vx*dt*3;p.y+=p.vy*dt*3;p.vy+=dt*2;p.life-=dt*1.4;return p.life>0;});
+ if(msgT>0)msgT-=dt;if(shake>0)shake-=dt*2;
+ if(state!=='play'||paused)return;
+ timer+=dt;
+ let dx=(keys.d||keys.arrowright?1:0)-(keys.a||keys.arrowleft?1:0);
+ let dy=(keys.s||keys.arrowdown?1:0)-(keys.w||keys.arrowup?1:0);
+ if(dx||dy)path=[];
+ if(!dx&&!dy&&path.length){const t=path[0],tx=t.x+.5,ty=t.y+.5,ddx=tx-player.x,ddy=ty-player.y,d=Math.hypot(ddx,ddy);
+  if(d<.08)path.shift();else{dx=ddx/d;dy=ddy/d;}}
+ const len=Math.hypot(dx,dy);
+ if(len>0){dx/=len;dy/=len;const sp=4.6*dt;
+  if(!collide(player.x+dx*sp,player.y))player.x+=dx*sp;
+  if(!collide(player.x,player.y+dy*sp))player.y+=dy*sp;
+  if(dx)player.face=dx>0?1:-1;player.walk+=dt*11;
+  if(Math.random()<.25)particles.push({x:player.x,y:player.y+.25,vx:(Math.random()-.5)*.4,vy:-.3,life:.7,col:'rgba(255,196,90,',r:2});
+ }
+ const cell=keyOf(Math.floor(player.x),Math.floor(player.y));
+ if(cell!==lastCell){lastCell=cell;steps++;markExplored();}
+ // pickups
+ for(const g of gems)if(!g.taken&&Math.hypot(g.x+.5-player.x,g.y+.5-player.y)<.55){g.taken=true;gemCount++;score+=150;burst(g.x+.5,g.y+.5,'rgba(90,240,255,',22);beep(880+gemCount*40,.18,'sine',.07);msg='Moon-gem claimed  +150';msgT=1.6;}
+ if(keyItem&&!hasKey&&Math.hypot(keyItem.x+.5-player.x,keyItem.y+.5-player.y)<.6){hasKey=true;burst(keyItem.x+.5,keyItem.y+.5,'rgba(255,205,70,',26);chord([523,659,784]);msg='Brass key found! The golden door will open';msgT=3;}
+ if(hasKey&&!doorOpen&&Math.hypot(door.x+.5-player.x,door.y+.5-player.y)<1.25){doorOpen=true;burst(door.x+.5,door.y+.5,'rgba(255,180,60,',34);chord([392,523,659,1046]);msg='The golden door swings open';msgT=3;}
+ // wraiths drift along corridors toward random nearby floor
+ for(const wr of wraiths){wr.t+=dt;if(Math.hypot(wr.tx+.5-wr.x,wr.ty+.5-wr.y)<.1){const opts=[[1,0],[-1,0],[0,1],[0,-1]].map(([a,b])=>({x:Math.floor(wr.x)+a,y:Math.floor(wr.y)+b})).filter(p=>!isWall(p.x,p.y));
+   if(opts.length){const o=opts[(Math.random()*opts.length)|0];wr.tx=o.x;wr.ty=o.y;}}
+  const ddx=wr.tx+.5-wr.x,ddy=wr.ty+.5-wr.y,d=Math.hypot(ddx,ddy)||1;wr.x+=ddx/d*wr.sp*dt;wr.y+=ddy/d*wr.sp*dt;
+  if(Math.hypot(wr.x-player.x,wr.y-player.y)<.55&&!shot){hearts--;shake=1;burst(player.x,player.y,'rgba(190,140,255,',30);beep(140,.4,'sawtooth',.06);
+   if(hearts<=0){state='over';}else{msg='A wraith snuffed your lantern! '+hearts+' flame'+(hearts>1?'s':'')+' left';msgT=3;player.x=1.5;player.y=1.5;path=[];markExplored();}}}
+ if(doorOpen&&Math.floor(player.x)===exit.x&&Math.floor(player.y)===exit.y){
+  totalTime+=timer;totalSteps+=steps;score+=Math.max(200,3000-Math.floor(timer)*8-steps*2)+hearts*250;
+  burst(exit.x+.5,exit.y+.5,'rgba(255,220,110,',50);chord([523,659,784,1046,1318]);
+  if(level>=2){state='win';}else{level++;timer=0;steps=0;genMaze(level);msg='Level '+(level+1)+' - '+LEVELS[level].name;msgT=3.5;}
+ }
+}
+// ---------- drawing ----------
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r);}
+function panel(x,y,w,h,fill='rgba(8,18,36,.88)'){rr(x,y,w,h,14);ctx.fillStyle=fill;ctx.fill();ctx.strokeStyle='rgba(125,211,205,.45)';ctx.lineWidth=1.5;ctx.stroke();
+ rr(x+5,y+5,w-10,h-10,10);ctx.strokeStyle='rgba(255,205,110,.18)';ctx.stroke();}
+function text(s,x,y,size=18,col='#e8f3f2',align='left',bold=false){ctx.font=(bold?'700 ':'')+size+'px Georgia,serif';ctx.textAlign=align;ctx.fillStyle=col;ctx.fillText(s,x,y);}
+function cam(){return{x:Math.max(0,Math.min(GW*TILE-W,player.x*TILE-W/2+40)),y:Math.max(0,Math.min(GH*TILE-H,player.y*TILE-H/2))};}
+function drawMaze(){
+ const c=cam();ctx.save();if(shake>0)ctx.translate((Math.random()-.5)*shake*10,(Math.random()-.5)*shake*10);
+ ctx.fillStyle='#0a1626';ctx.fillRect(-20,-20,W+40,H+40);
+ const x0=Math.max(0,Math.floor(c.x/TILE)-1),x1=Math.min(GW-1,Math.ceil((c.x+W)/TILE)+1);
+ const y0=Math.max(0,Math.floor(c.y/TILE)-1),y1=Math.min(GH-1,Math.ceil((c.y+H)/TILE)+1);
+ for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){
+  const sx=x*TILE-c.x,sy=y*TILE-c.y,h=hash(x,y);
+  if(grid[y][x]===0){ // floor
+   ctx.fillStyle=(x+y)%2?'#0e2129':'#0b1c24';ctx.fillRect(sx,sy,TILE,TILE);
+   ctx.fillStyle=h>.6?'rgba(94,190,170,.10)':'rgba(0,0,0,.13)';ctx.fillRect(sx+3,sy+3,TILE-6,TILE-6);
+   ctx.strokeStyle='rgba(70,140,145,.20)';ctx.strokeRect(sx+.5,sy+.5,TILE-1,TILE-1);
+   if(h>.82){ctx.fillStyle='rgba(110,220,170,.35)';for(let i=0;i<4;i++)ctx.fillRect(sx+8+h*28,sy+30-i*4,2,6);}
+  }else{ // stone wall, teal-indigo with lit top edge
+   const g=ctx.createLinearGradient(sx,sy,sx,sy+TILE);
+   g.addColorStop(0,h>.5?'#3d7d8c':'#357084');g.addColorStop(.55,'#25536e');g.addColorStop(1,'#16294a');
+   ctx.fillStyle=g;ctx.fillRect(sx,sy,TILE,TILE);
+   ctx.fillStyle='rgba(165,240,225,.30)';ctx.fillRect(sx,sy,TILE,4);
+   ctx.fillStyle='rgba(0,0,0,.35)';ctx.fillRect(sx,sy+TILE-6,TILE,6);
+   ctx.strokeStyle='rgba(6,16,30,.75)';ctx.lineWidth=2;ctx.strokeRect(sx+1,sy+1,TILE-2,TILE-2);
+   ctx.strokeStyle='rgba(120,200,200,.14)';ctx.lineWidth=1;
+   ctx.beginPath();ctx.moveTo(sx+4,sy+TILE*(.35+h*.3));ctx.lineTo(sx+TILE-4,sy+TILE*(.35+h*.3));ctx.stroke();
+   if(h>.72){ctx.strokeStyle='rgba(0,0,0,.4)';ctx.beginPath();ctx.moveTo(sx+10+h*20,sy+8);ctx.lineTo(sx+6+h*24,sy+24);ctx.lineTo(sx+14+h*18,sy+38);ctx.stroke();}
+   if(h>.88){ctx.fillStyle='rgba(255,196,90,.85)';ctx.beginPath();ctx.arc(sx+TILE/2,sy+16,3.5,0,7);ctx.fill();
+    const tg=ctx.createRadialGradient(sx+TILE/2,sy+16,2,sx+TILE/2,sy+16,34);tg.addColorStop(0,'rgba(255,180,70,.35)');tg.addColorStop(1,'rgba(255,180,70,0)');ctx.fillStyle=tg;ctx.fillRect(sx-20,sy-20,TILE+40,TILE+40);}
+  }
+ }
+ // click path trail
+ if(path.length){ctx.fillStyle='rgba(255,220,140,.75)';for(const p of path){ctx.beginPath();ctx.arc(p.x*TILE+TILE/2-c.x,p.y*TILE+TILE/2-c.y,4,0,7);ctx.fill();}}
+ // gems
+ for(const g of gems){if(g.taken)continue;const sx=g.x*TILE+TILE/2-c.x,sy=g.y*TILE+TILE/2-c.y+Math.sin(clock*3+g.x)*3;
+  const gl=ctx.createRadialGradient(sx,sy,2,sx,sy,30);gl.addColorStop(0,'rgba(110,240,255,.55)');gl.addColorStop(1,'rgba(110,240,255,0)');ctx.fillStyle=gl;ctx.fillRect(sx-30,sy-30,60,60);
+  ctx.save();ctx.translate(sx,sy);ctx.rotate(Math.sin(clock*2+g.y)*.25);
+  ctx.fillStyle='#7df3ff';ctx.beginPath();ctx.moveTo(0,-13);ctx.lineTo(9,0);ctx.lineTo(0,14);ctx.lineTo(-9,0);ctx.closePath();ctx.fill();
+  ctx.fillStyle='#eaffff';ctx.beginPath();ctx.moveTo(0,-13);ctx.lineTo(9,0);ctx.lineTo(0,2);ctx.lineTo(-9,0);ctx.closePath();ctx.fill();ctx.restore();}
+ // key
+ if(keyItem&&!hasKey){const sx=keyItem.x*TILE+TILE/2-c.x,sy=keyItem.y*TILE+TILE/2-c.y+Math.sin(clock*3.4)*3;
+  const gl=ctx.createRadialGradient(sx,sy,2,sx,sy,38);gl.addColorStop(0,'rgba(255,205,80,.65)');gl.addColorStop(1,'rgba(255,205,80,0)');ctx.fillStyle=gl;ctx.fillRect(sx-38,sy-38,76,76);
+  ctx.strokeStyle='#ffd35e';ctx.lineWidth=5;ctx.beginPath();ctx.arc(sx-8,sy-4,8,0,7);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(sx-2,sy+2);ctx.lineTo(sx+15,sy+14);ctx.moveTo(sx+9,sy+9);ctx.lineTo(sx+15,sy+4);ctx.moveTo(sx+13,sy+13);ctx.lineTo(sx+19,sy+8);ctx.stroke();}
+ // golden door
+ {const sx=door.x*TILE-c.x,sy=door.y*TILE-c.y;
+  if(!doorOpen){const g=ctx.createLinearGradient(sx,sy,sx,sy+TILE);g.addColorStop(0,'#8a5a18');g.addColorStop(.5,'#c98f26');g.addColorStop(1,'#6e4510');
+   ctx.fillStyle=g;rr(sx+4,sy+2,TILE-8,TILE-2,16);ctx.fill();ctx.strokeStyle='#ffe29a';ctx.lineWidth=2;ctx.stroke();
+   ctx.strokeStyle='rgba(80,45,5,.8)';for(let i=1;i<4;i++){ctx.beginPath();ctx.moveTo(sx+4+i*(TILE-8)/4,sy+6);ctx.lineTo(sx+4+i*(TILE-8)/4,sy+TILE-4);ctx.stroke();}
+   ctx.fillStyle='#3a2405';ctx.beginPath();ctx.arc(sx+TILE/2,sy+TILE/2-3,6,0,7);ctx.fill();ctx.fillRect(sx+TILE/2-2.5,sy+TILE/2-2,5,11);
+   text('LOCKED',sx+TILE/2,sy-6,11,'#ffd35e','center',true);}
+  else{ctx.strokeStyle='rgba(255,215,120,.8)';ctx.lineWidth=3;rr(sx+4,sy+2,TILE-8,TILE-2,16);ctx.stroke();}}
+ // exit portal
+ {const sx=exit.x*TILE+TILE/2-c.x,sy=exit.y*TILE+TILE/2-c.y;
+  const gl=ctx.createRadialGradient(sx,sy,4,sx,sy,86);gl.addColorStop(0,'rgba(255,225,140,.9)');gl.addColorStop(.45,'rgba(255,170,60,.35)');gl.addColorStop(1,'rgba(255,170,60,0)');
+  ctx.fillStyle=gl;ctx.fillRect(sx-86,sy-86,172,172);
+  for(let i=0;i<3;i++){ctx.strokeStyle=['#fff3c4','#ffd35e','#ff9d3c'][i];ctx.lineWidth=4-i;
+   ctx.beginPath();ctx.ellipse(sx,sy,15-i*3.5,21-i*3,Math.sin(clock*2+i)*.18,clock*(1.4+i*.5),clock*(1.4+i*.5)+4.6);ctx.stroke();}
+  ctx.fillStyle='#fff8dc';ctx.beginPath();ctx.ellipse(sx,sy,7,12,0,0,7);ctx.fill();
+  text('EXIT',sx,sy-34,15,'#ffe9a8','center',true);
+  for(let i=0;i<7;i++){const a=clock*2+i*0.9;ctx.fillStyle='rgba(255,230,160,.9)';ctx.beginPath();ctx.arc(sx+Math.cos(a)*24,sy+Math.sin(a)*28,2.2,0,7);ctx.fill();}}
+ // wraiths
+ for(const wr of wraiths){const sx=wr.x*TILE-c.x,sy=wr.y*TILE-c.y+Math.sin(clock*3+wr.t)*4;
+  const gl=ctx.createRadialGradient(sx,sy,2,sx,sy,44);gl.addColorStop(0,'rgba(170,120,255,.45)');gl.addColorStop(1,'rgba(170,120,255,0)');ctx.fillStyle=gl;ctx.fillRect(sx-44,sy-44,88,88);
+  ctx.fillStyle='rgba(205,180,255,.88)';ctx.beginPath();ctx.arc(sx,sy-6,14,Math.PI,0);
+  for(let i=0;i<=4;i++)ctx.lineTo(sx+14-i*7,sy+16+((i%2)?-6:2)+Math.sin(clock*6+i)*2);
+  ctx.closePath();ctx.fill();
+  ctx.fillStyle='#241040';ctx.beginPath();ctx.arc(sx-5,sy-8,3,0,7);ctx.arc(sx+5,sy-8,3,0,7);ctx.fill();
+  ctx.beginPath();ctx.ellipse(sx,sy+1,3.4,5,0,0,7);ctx.fill();}
+ // player: hooded lantern keeper
+ {const sx=player.x*TILE-c.x,sy=player.y*TILE-c.y,bob=Math.abs(Math.sin(player.walk))*3;
+  ctx.fillStyle='rgba(0,0,0,.45)';ctx.beginPath();ctx.ellipse(sx,sy+18,15,6,0,0,7);ctx.fill();
+  const cg=ctx.createLinearGradient(sx,sy-24,sx,sy+20);cg.addColorStop(0,'#1f7a72');cg.addColorStop(1,'#0d3f4a');
+  ctx.fillStyle=cg;ctx.beginPath();ctx.moveTo(sx,sy-26-bob);ctx.quadraticCurveTo(sx+17*player.face,sy-8-bob,sx+13,sy+18);
+  ctx.quadraticCurveTo(sx,sy+23,sx-13,sy+18);ctx.quadraticCurveTo(sx-16,sy-10-bob,sx,sy-26-bob);ctx.fill();
+  ctx.strokeStyle='rgba(255,210,120,.75)';ctx.lineWidth=2;ctx.stroke();
+  ctx.fillStyle='#f2c99a';ctx.beginPath();ctx.arc(sx+2*player.face,sy-13-bob,8.5,0,7);ctx.fill();
+  ctx.fillStyle='#123f3a';ctx.beginPath();ctx.arc(sx,sy-17-bob,11,Math.PI*.95,Math.PI*2.05);ctx.fill();
+  ctx.fillStyle='#20303a';ctx.beginPath();ctx.arc(sx+5*player.face,sy-13-bob,1.8,0,7);ctx.fill();
+  ctx.strokeStyle='#ffd35e';ctx.lineWidth=2.5;ctx.beginPath();ctx.moveTo(sx,sy+2);ctx.lineTo(sx+9*player.face,sy+8);ctx.stroke();
+  // lantern in hand
+  const lx=sx+19*player.face,ly=sy+6-bob;
+  const gl=ctx.createRadialGradient(lx,ly,2,lx,ly,60);gl.addColorStop(0,'rgba(255,214,110,.95)');gl.addColorStop(.35,'rgba(255,170,60,.35)');gl.addColorStop(1,'rgba(255,170,60,0)');
+  ctx.fillStyle=gl;ctx.fillRect(lx-60,ly-60,120,120);
+  ctx.fillStyle='#2b1c08';rr(lx-7,ly-10,14,20,4);ctx.fill();ctx.strokeStyle='#ffd35e';ctx.lineWidth=2;ctx.stroke();
+  ctx.fillStyle='#ffe9a8';ctx.beginPath();ctx.ellipse(lx,ly+1,4,6.5+Math.sin(clock*9)*1.2,0,0,7);ctx.fill();}
+ // particles (world space)
+ for(const p of particles){ctx.fillStyle=p.col+(p.life*.9)+')';ctx.beginPath();ctx.arc(p.x*TILE-c.x,p.y*TILE-c.y,p.r,0,7);ctx.fill();}
+ ctx.restore();
+ // fog: explored dim, unexplored dark, lantern cuts a warm hole
+ const px=player.x*TILE-c.x,py=player.y*TILE-c.y;
+ ctx.save();
+ for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++){if(explored.has(keyOf(x,y)))continue;
+  const sx=x*TILE-c.x,sy=y*TILE-c.y,d=Math.hypot(sx+TILE/2-px,sy+TILE/2-py);
+  if(d>430){ctx.fillStyle='rgba(3,7,17,.93)';ctx.fillRect(sx,sy,TILE,TILE);}}
+ const fog=ctx.createRadialGradient(px,py,120,px,py,470);
+ fog.addColorStop(0,'rgba(4,8,20,0)');fog.addColorStop(.55,'rgba(4,8,20,.10)');fog.addColorStop(1,'rgba(3,6,16,.62)');
+ ctx.fillStyle=fog;ctx.fillRect(0,0,W,H);
+ const warm=ctx.createRadialGradient(px,py,10,px,py,300);
+ warm.addColorStop(0,'rgba(255,190,90,.20)');warm.addColorStop(1,'rgba(255,190,90,0)');
+ ctx.fillStyle=warm;ctx.fillRect(0,0,W,H);
+ ctx.restore();
+}
+function exploredPct(){let tot=0;for(let y=0;y<GH;y++)for(let x=0;x<GW;x++)if(grid[y][x]===0)tot++;
+ let seen=0;explored.forEach(k=>{const[x,y]=k.split(',').map(Number);if(grid[y]&&grid[y][x]===0)seen++;});
+ return Math.min(100,Math.round(seen/Math.max(1,tot)*100));}
+function drawMinimap(){
+ const mw=252,mh=Math.round(mw*GH/GW),x=W-mw-18,y=92;
+ panel(x-10,y-34,mw+20,mh+76);
+ text('MAP - fills as you explore',x,y-12,14,'#aee8df','left',true);
+ text(exploredPct()+'%',x+mw,y-12,15,'#ffd35e','right',true);
+ const cw=mw/GW,ch=mh/GH;
+ ctx.fillStyle='#060d1c';ctx.fillRect(x,y,mw,mh);
+ for(let gy=0;gy<GH;gy++)for(let gx=0;gx<GW;gx++){if(!explored.has(keyOf(gx,gy)))continue;
+  ctx.fillStyle=grid[gy][gx]===1?'#2e6b78':'#17394a';ctx.fillRect(x+gx*cw,y+gy*ch,Math.ceil(cw),Math.ceil(ch));}
+ for(const g of gems)if(!g.taken&&explored.has(keyOf(g.x,g.y))){ctx.fillStyle='#7df3ff';ctx.beginPath();ctx.arc(x+(g.x+.5)*cw,y+(g.y+.5)*ch,3,0,7);ctx.fill();}
+ if(keyItem&&!hasKey&&explored.has(keyOf(keyItem.x,keyItem.y))){ctx.fillStyle='#ffd35e';ctx.beginPath();ctx.arc(x+(keyItem.x+.5)*cw,y+(keyItem.y+.5)*ch,4.5,0,7);ctx.fill();}
+ if(explored.has(keyOf(exit.x,exit.y))||doorOpen){ctx.fillStyle='#ffb03c';ctx.beginPath();ctx.arc(x+(exit.x+.5)*cw,y+(exit.y+.5)*ch,5.5+Math.sin(clock*5)*1.4,0,7);ctx.fill();
+  text('EXIT',x+(exit.x+.5)*cw,y+(exit.y+.5)*ch-9,10,'#ffe9a8','center',true);}
+ if(!doorOpen){ctx.fillStyle='#c98f26';ctx.fillRect(x+door.x*cw,y+door.y*ch,cw,ch);}
+ ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(x+player.x*cw,y+player.y*ch,4.6,0,7);ctx.fill();
+ ctx.strokeStyle='#ffd35e';ctx.lineWidth=2;ctx.beginPath();ctx.arc(x+player.x*cw,y+player.y*ch,8+Math.sin(clock*5)*2,0,7);ctx.stroke();
+ text(hasKey?'Key: in hand':'Key: not found',x,y+mh+24,14,hasKey?'#ffd35e':'#9db8c4');
+ text(doorOpen?'Door: OPEN':'Door: locked',x+mw,y+mh+24,14,doorOpen?'#8ff0b3':'#ffb0a0','right');
+}
+function drawHUD(){
+ panel(16,14,742,64);
+ text('LANTERN LABYRINTH',34,42,21,'#ffe9a8','left',true);
+ text('Level '+(level+1)+' / 3 - '+LEVELS[level].name,34,66,14,'#aee8df');
+ const stats=[['TIME',fmt(timer)],['STEPS',String(steps)],['GEMS',gemCount+' / '+LEVELS[level].gems],['SCORE',String(score)]];
+ stats.forEach(([k,v],i)=>{const x=330+i*108;text(k,x,38,11,'#8fb6c2','center',true);text(v,x,64,23,'#ffffff','center',true);});
+ // hearts as flames
+ for(let i=0;i<3;i++){const x=706+i*0; }
+ panel(16,H-58,742,44);
+ text('WASD / Arrows move    Click a corridor to pathfind    P pause    R restart    M mute',34,H-30,15,'#cfe6e2');
+ const goal=doorOpen?exit:(hasKey?door:keyItem);
+ if(goal){const ang=Math.atan2(goal.y+.5-player.y,goal.x+.5-player.x);
+  ctx.save();ctx.translate(700,H-40);ctx.rotate(ang);ctx.fillStyle='#ffd35e';
+  ctx.beginPath();ctx.moveTo(13,0);ctx.lineTo(-7,-7);ctx.lineTo(-3,0);ctx.lineTo(-7,7);ctx.closePath();ctx.fill();ctx.restore();
+  text(doorOpen?'EXIT':hasKey?'door':'key',700,H-18,10,'#ffd35e','center',true);}
+ panel(W-430,H-58,412,44);
+ text('lantern flames',W-412,H-30,14,'#9db8c4');
+ for(let i=0;i<3;i++){const x=W-300+i*36,y=H-36;ctx.fillStyle=i<hearts?'#ffb03c':'rgba(120,130,150,.35)';
+  ctx.beginPath();ctx.moveTo(x,y-14);ctx.quadraticCurveTo(x+10,y+2,x,y+12);ctx.quadraticCurveTo(x-10,y+2,x,y-14);ctx.fill();}
+ text(hearts+' / 3',W-170,H-30,15,'#ffe9a8','left',true);
+ if(msgT>0){const w=ctx.measureText(msg).width;panel(W/2-320,88,640,42,'rgba(10,26,40,.92)');text(msg,W/2,115,19,'#ffe9a8','center',true);}
+ if(paused){ctx.fillStyle='rgba(3,8,18,.65)';ctx.fillRect(0,0,W,H);panel(W/2-230,H/2-90,460,180);
+  text('PAUSED',W/2,H/2-28,42,'#ffe9a8','center',true);text('Press P to keep exploring',W/2,H/2+18,19,'#cfe6e2','center');}
+}
+function bigTitle(){
+ drawMaze();drawMinimap();
+ ctx.fillStyle='rgba(3,8,18,.55)';ctx.fillRect(0,0,W,H);
+ panel(W/2-430,120,860,540,'rgba(7,17,34,.92)');
+ text('LANTERN',W/2,238,76,'#ffe9a8','center',true);
+ text('LABYRINTH',W/2,316,76,'#8ff0e2','center',true);
+ text('Three drowned mazes. One lantern. A map that fills as you go.',W/2,362,21,'#d7ecec','center');
+ const rows=[['Find the brass key','it opens the golden door guarding the exit portal'],
+ ['Gather moon-gems','every gem is +150, hidden in dead ends worth the detour'],
+ ['Dodge the wraiths','each touch snuffs a flame - lose all three and the dark wins'],
+ ['Beat the clock','your run is timed and every step is counted']];
+ rows.forEach(([a,b],i)=>{const y=412+i*44;text('◆',W/2-330,y,17,'#ffd35e','center',true);
+  text(a,W/2-305,y,20,'#ffffff','left',true);text('-  '+b,W/2-305+ctx.measureText(a).width+58,y,17,'#a9c8cc');});
+ rr(W/2-170,592,340,52,26);ctx.fillStyle='#c98f26';ctx.fill();ctx.strokeStyle='#ffe29a';ctx.lineWidth=2;ctx.stroke();
+ text('ENTER THE MAZE  (Enter)',W/2,626,21,'#241503','center',true);
+}
+function endScreen(win){
+ drawMaze();drawMinimap();drawHUD();
+ ctx.fillStyle='rgba(3,8,18,.62)';ctx.fillRect(0,0,W,H);
+ panel(W/2-360,150,720,500,'rgba(7,17,34,.94)');
+ text(win?'YOU FOUND THE WAY OUT':'THE DARK WINS',W/2,240,win?46:52,win?'#ffe9a8':'#c9a8ff','center',true);
+ text(win?'All three labyrinths escaped, lantern still burning.':'Your last flame went out in '+LEVELS[level].name+'.',W/2,282,20,'#d7ecec','center');
+ const rows=[['Total time',fmt(totalTime||timer)],['Total steps',String(totalSteps||steps)],['Moon-gems',String(gemCount)],['Flames left',String(Math.max(0,hearts))],['Map explored',exploredPct()+'%'],['FINAL SCORE',String(score)]];
+ rows.forEach(([k,v],i)=>{const y=336+i*44;const last=i===rows.length-1;
+  if(last){rr(W/2-260,y-30,520,46,12);ctx.fillStyle='rgba(201,143,38,.25)';ctx.fill();ctx.strokeStyle='#ffd35e';ctx.stroke();}
+  text(k,W/2-240,y,19,last?'#ffe9a8':'#a9c8cc','left',last);text(v,W/2+240,y,last?28:21,'#ffffff','right',true);});
+ rr(W/2-170,578,340,50,25);ctx.fillStyle='#c98f26';ctx.fill();ctx.strokeStyle='#ffe29a';ctx.stroke();
+ text('PLAY AGAIN  (Enter)',W/2,610,20,'#241503','center',true);
+}
+function draw(){
+ ctx.clearRect(0,0,W,H);
+ if(state==='title')bigTitle();
+ else if(state==='win')endScreen(true);
+ else if(state==='over')endScreen(false);
+ else{drawMaze();drawMinimap();drawHUD();}
+}
+function frame(now){const dt=Math.min(.05,(now-last)/1000);last=now;update(dt);draw();requestAnimationFrame(frame);}
+// input
+addEventListener('keydown',e=>{initAudio();const k=e.key.toLowerCase();keys[k]=true;
+ if(['arrowup','arrowdown','arrowleft','arrowright',' '].includes(k))e.preventDefault();
+ if(k==='enter'&&(state==='title'||state==='win'||state==='over'))startRun();
+ if(k==='p'&&state==='play')paused=!paused;
+ if(k==='r'&&state!=='title')startRun();
+ if(k==='m'){audio=audio?null:audio;if(!audio)initAudio();}
+});
+addEventListener('keyup',e=>{keys[e.key.toLowerCase()]=false;});
+cv.addEventListener('pointerdown',e=>{initAudio();const r=cv.getBoundingClientRect();
+ const mx=(e.clientX-r.left)*W/r.width,my=(e.clientY-r.top)*H/r.height;
+ if(state!=='play'){startRun();return;}
+ const c=cam(),tx=Math.floor((mx+c.x)/TILE),ty=Math.floor((my+c.y)/TILE);
+ if(tx>=0&&ty>=0&&tx<GW&&ty<GH&&!isWall(tx,ty)){const p=bfs(Math.floor(player.x),Math.floor(player.y),tx,ty);if(p.length>1){path=p.slice(1);beep(660,.08,'sine',.04);}}
+});
+// deterministic screenshot scenes: real game state, posed mid-run
+function poseShot(kind){
+ level=0;genMaze(0);state='play';hearts=3;score=0;
+ const reveal=(frac)=>{ // reveal by BFS distance from start, like a real explored trail
+  const dist=new Map([[keyOf(1,1),0]]),q=[[1,1]];let max=0;
+  while(q.length){const[x,y]=q.shift(),d=dist.get(keyOf(x,y));max=Math.max(max,d);
+   for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){const nx=x+dx,ny=y+dy,k=keyOf(nx,ny);
+    if(!dist.has(k)&&nx>=0&&ny>=0&&nx<GW&&ny<GH&&grid[ny][nx]===0){dist.set(k,d+1);q.push([nx,ny]);}}}
+  explored=new Set();dist.forEach((d,k)=>{if(d<=max*frac){const[x,y]=k.split(',').map(Number);
+   for(let yy=y-1;yy<=y+1;yy++)for(let xx=x-1;xx<=x+1;xx++)if(xx>=0&&yy>=0&&xx<GW&&yy<GH)explored.add(keyOf(xx,yy));}});
+  let best={x:1,y:1},bd=-1;dist.forEach((d,k)=>{if(d<=max*frac&&d>bd){bd=d;const[x,y]=k.split(',').map(Number);best={x,y};}});
+  return best;};
+ if(kind==='title'){const p=reveal(.62);player.x=p.x+.5;player.y=p.y+.5;timer=83;steps=214;gemCount=3;score=1350;hasKey=true;state='title';}
+ else if(kind==='play'){const p=reveal(.55);player.x=p.x+.5;player.y=p.y+.5;timer=83;steps=187;gemCount=3;score=1200;hasKey=false;
+  gems.slice(0,3).forEach(g=>g.taken=true);msg='Moon-gem claimed  +150';msgT=9;markExplored();}
+ else if(kind==='map'){const p=reveal(.93);player.x=Math.max(1,exit.x-3)+.5;player.y=exit.y+.5;
+  if(isWall(Math.floor(player.x),Math.floor(player.y))){player.x=p.x+.5;player.y=p.y+.5;}
+  timer=161;steps=342;gemCount=6;score=2850;hasKey=true;doorOpen=true;markExplored();
+  msg='The golden door swings open - EXIT ahead';msgT=9;}
+ else if(kind==='win'){const p=reveal(.97);player.x=exit.x+.5;player.y=exit.y+.5;hasKey=true;doorOpen=true;
+  timer=148;steps=391;gemCount=19;score=8740;totalTime=412;totalSteps=1086;hearts=2;state='win';markExplored();}
+ clock=2.4;
+}
+if(shot)poseShot(shot);else{genMaze(0);const p={x:6,y:5};player.x=1.5;player.y=1.5;markExplored();}
+requestAnimationFrame(frame);
+</script></body></html>
